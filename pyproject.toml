@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wellfield"
-version = "0.1.0"
-description = "Pumping-test analysis, wellhead protection zones and injection-well screening for confined aquifers"
+version = "0.2.0"
+description = "Pumping tests (Theis, Hantush–Jacob, recovery), wellhead protection zones, river water in wells and injection-well screening"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}

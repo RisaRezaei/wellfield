@@ -7,18 +7,17 @@ import argparse
 import csv
 import json
 import os
-import sys
 import tomllib
 
 import numpy as np
 
-from .pumping_test import fit_theis, theis_drawdown, TIME_UNITS
+from .pumping_test import (fit_pumping_test, fit_recovery, model_drawdown, theis_drawdown, hantush_drawdown,
+                           TIME_UNITS)
 from .regional_flow import fit_plane, compass
-from .flowfield import FlowField, Well
-from .zones import isochrones, polygon_area, connection, siting_scan, doublet_critical_distance
+from .flowfield import FlowField, Well, Boundary
+from .zones import isochrones, polygon_area, connection, siting_scan, doublet_critical_distance, river_share
 from .transport import streamtube_breakthrough
 
-C_BLUE, C_ORANGE, C_AQUA, C_GREY = '#2a78d6', '#eb6834', '#1baf7a', '#9aa3b2'
 
 
 def read_csv(path, required):
@@ -33,10 +32,11 @@ def read_csv(path, required):
     return [{k: r[cols[k]].strip() for k in cols} for r in rows]
 
 
-def run(cfg_path):
+def run(cfg_path, theme=None):
     base = os.path.dirname(os.path.abspath(cfg_path))
     with open(cfg_path, 'rb') as f:
         cfg = tomllib.load(f)
+    set_theme(theme or cfg.get('figures', {}).get('theme', 'day'))
     p = lambda name: os.path.join(base, name)
     out_dir = p(cfg.get('output', 'out'))
     os.makedirs(out_dir, exist_ok=True)
@@ -46,25 +46,71 @@ def run(cfg_path):
     aq = cfg['aquifer']
     b, n = float(aq['thickness']), float(aq['porosity'])
 
-    # 1 pumping test -----------------------------------------------------------
+    # 1 pumping test (and recovery) ----------------------------------------------
     T = aq.get('transmissivity')
     pt = cfg.get('pumping_test')
+    fit = None
     if pt:
+        unit = pt.get('time_unit', 'minutes')
+        if unit not in TIME_UNITS:
+            raise SystemExit(f'pumping_test.time_unit must be one of {list(TIME_UNITS)}')
+        k = TIME_UNITS[unit]
         rows = read_csv(p(pt['file']), ['time', 'drawdown'])
-        k = TIME_UNITS[pt.get('time_unit', 'minutes')]
         t = np.array([float(r['time']) for r in rows]) * k
         s = np.array([float(r['drawdown']) for r in rows])
-        fit = fit_theis(t, s, float(pt['rate']), float(pt['distance']))
+        Qp, rp = float(pt['rate']), float(pt['distance'])
+        try:
+            fit = fit_pumping_test(t, s, Qp, rp, pt.get('model', 'auto'))
+        except ValueError as e:
+            raise SystemExit(f'pumping test: {e}')
         R['pumping_test'] = fit
         if T is None:
             T = fit['T']
-        report += ['## Pumping test',
-                   f"- Theis: T = {fit['T']:.0f} m²/day (95 %: {fit['T_95'][0]:.0f}–{fit['T_95'][1]:.0f}), "
-                   f"S = {fit['S']:.2e}, RMSE = {fit['rmse'] * 1000:.0f} mm",
-                   f"- Cooper–Jacob check: T = {fit['cooper_jacob']['T']:.0f} m²/day, S = {fit['cooper_jacob']['S']:.2e}",
-                   f"- Hydraulic conductivity K = T / b = {fit['T'] / b:.1f} m/day", '']
-        plot_pumping_test(t / k, s, fit, float(pt['rate']), float(pt['distance']), k, pt.get('time_unit', 'minutes'),
-                          os.path.join(out_dir, 'pumping_test.png'))
+        th = fit if fit['model'] == 'theis' else fit['theis']
+        report += ['## Pumping test', f"- Model: {fit['choice']}"]
+        if fit['model'] == 'hantush':
+            report += [f"- Hantush–Jacob (leaky aquifer): T = {fit['T']:.0f} m²/day (95 %: {fit['T_95'][0]:.0f}–{fit['T_95'][1]:.0f}), "
+                       f"S = {fit['S']:.2e}, leakage factor B = {fit['B']:.0f} m (95 %: {fit['B_95'][0]:.0f}–{fit['B_95'][1]:.0f}), "
+                       f"RMSE = {fit['rmse'] * 1000:.0f} mm",
+                       f"- Aquitard leakance K′/b′ = T / B² = {fit['leakance']:.1e} per day "
+                       f"(hydraulic resistance {1 / fit['leakance']:,.0f} days)",
+                       f"- Theis, for comparison: T = {th['T']:.0f} m²/day, RMSE = {th['rmse'] * 1000:.0f} mm"]
+        else:
+            report.append(f"- Theis: T = {th['T']:.0f} m²/day (95 %: {th['T_95'][0]:.0f}–{th['T_95'][1]:.0f}), "
+                          f"S = {th['S']:.2e}, RMSE = {th['rmse'] * 1000:.0f} mm")
+            if th['cooper_jacob']:
+                report.append(f"- Cooper–Jacob check: T = {th['cooper_jacob']['T']:.0f} m²/day, S = {th['cooper_jacob']['S']:.2e}")
+        report.append(f"- Hydraulic conductivity K = T / b = {fit['T'] / b:.1f} m/day")
+        rec = rec_data = None
+        if pt.get('recovery_file'):
+            if 'pumping_duration' not in pt:
+                raise SystemExit('pumping_test.pumping_duration (in time_unit) is needed with recovery_file')
+            rows = read_csv(p(pt['recovery_file']), ['time', 'drawdown'])
+            tr = np.array([float(r['time']) for r in rows]) * k
+            sr = np.array([float(r['drawdown']) for r in rows])
+            tpump = float(pt['pumping_duration']) * k
+            try:
+                rec = fit_recovery(tr, sr, Qp, tpump, rp, B=fit['B'] if fit['model'] == 'hantush' else None)
+            except ValueError as e:
+                raise SystemExit(f'recovery test: {e}')
+            rec_data = (tr / k, sr, tpump)
+            R['recovery_test'] = rec
+            diff = (rec['T'] / fit['T'] - 1) * 100
+            report.append(f"- Recovery after {float(pt['pumping_duration']):g} {unit} of pumping (superposition fit"
+                          f"{', with B from the pumping test' if rec['leaky'] else ''}): T = {rec['T']:.0f} m²/day "
+                          f"(95 %: {rec['T_95'][0]:.0f}–{rec['T_95'][1]:.0f}), S = {rec['S']:.2e}; "
+                          + ('T matches the pumping test' if abs(diff) < 1 else
+                             f"T is {abs(diff):.0f} % {'higher' if diff >= 0 else 'lower'} than from the pumping test"))
+            if rec['S_at_bound']:
+                report.append('- The recovery data do not pin down S (the fit ends at the edge of its range); use S from the pumping test')
+            if not rec['leaky']:
+                ln = rec['line']
+                off = abs(ln['intercept']) > 0.05 * float(np.max(sr))
+                report.append(f"- Theis recovery line: T = {ln['T']:.0f} m²/day from {ln['n_points']} late readings; "
+                              + ("it does not pass through the origin, which points to a boundary or leakage"
+                                 if off else "it passes through the origin, as it should"))
+        report.append('')
+        plot_pumping_test(t / k, s, fit, Qp, rp, k, unit, os.path.join(out_dir, 'pumping_test.png'), rec, rec_data)
     if T is None:
         raise SystemExit('give aquifer.transmissivity or a [pumping_test] section')
     T = float(T)
@@ -86,15 +132,67 @@ def run(cfg_path):
     R['regional_flow'] = plane
     report += ['## Regional flow',
                f"- Gradient {plane['gradient']:.4f} toward {plane['flow_azimuth']:.0f}° ({plane['direction']})",
-               f"- Seepage velocity {v0:.3f} m/day ({v0 * 365:.0f} m/year)", '']
+               f"- Seepage velocity {v0:.3f} m/day ({v0 * 365:.0f} m/year)"]
+    if fit and fit['model'] == 'hantush':
+        report.append('- Flow paths and zones treat the aquifer as confined. With leakage, part of the pumped water comes '
+                      'down through the aquitard, so the zones in the aquifer are drawn on the large side, and the ground '
+                      'above them belongs to the catchment too.')
+    report.append('')
 
     # wells and flow field -----------------------------------------------------
     rows = read_csv(p(cfg['wells']['file']), ['name', 'x', 'y', 'rate'])
     wells = [Well(r['name'], float(r['x']), float(r['y']), float(r['rate'])) for r in rows]
-    field = FlowField.from_gradient(T, b, n, A, B, wells)
+    bc = cfg.get('boundary')
+    boundary = None
+    if bc:
+        pts = bc.get('points')
+        if not pts or len(pts) != 2 or any(len(q) != 2 for q in pts):
+            raise SystemExit('boundary.points must be two points on the line, e.g. [[0, -500], [0, 500]]')
+        try:
+            boundary = Boundary(bc.get('type', 'river'), *map(float, pts[0]), *map(float, pts[1]))
+        except ValueError as e:
+            raise SystemExit(f'boundary: {e}')
+    try:
+        field = FlowField.from_gradient(T, b, n, A, B, wells, boundary)
+    except ValueError as e:
+        raise SystemExit(f'boundary: {e}')
     stag = field.stagnation_points()
     R['wells'] = [dict(name=w.name, x=w.x, y=w.y, rate=w.Q) for w in wells]
     R['stagnation_points'] = stag
+    if boundary is not None:
+        dist = {w.name: field.distance_to_boundary(w.name) for w in wells}
+        near = min(dist, key=dist.get)
+        R['boundary'] = dict(type=boundary.kind, points=pts, distance_to_wells=dist, flow_note=field.flow_note)
+        what = ('River (constant head)' if boundary.kind == 'river' else 'Barrier (no flow)')
+        report += [f"## {what}",
+                   f"- Straight line through ({pts[0][0]:g}, {pts[0][1]:g}) and ({pts[1][0]:g}, {pts[1][1]:g}), "
+                   f"modelled with image wells; nearest well: {near}, {dist[near]:.0f} m away"]
+        if field.flow_note:
+            report.append(f"- Note: {field.flow_note}")
+        report.append('')
+        if boundary.kind == 'river':
+            R['river_water'] = {}
+            young = float(bc.get('young_days', 50))
+            names = bc.get('wells') or [w.name for w in wells if w.Q > 0]
+            report.append('## River water in the wells')
+            for nm in names:
+                rs = river_share(field, nm, young_days=young)
+                R['river_water'][nm] = {k_: v for k_, v in rs.items() if k_ != 'times'}
+                w = field.well(nm)
+                head = f"- {nm} ({w.Q:,.0f} m³/day, {rs['distance_to_river']:.0f} m from the river): "
+                if rs['share'] > 0:
+                    line = (head + f"{rs['share'] * 100:.0f} % of its water comes from the river; the first river water "
+                            f"arrives after {rs['first_arrival']:.0f} days and half of it within {rs['median_travel_time']:.0f} days; "
+                            + (f"{rs['share_younger'] * 100:.0f} % of the pumped water left the river less than {young:g} days ago"
+                               if rs['share_younger'] > 0 else f"none of it left the river less than {young:g} days ago"))
+                else:
+                    line = head + 'none of its water comes from the river'
+                if rs['critical_rate'] > 0:
+                    line += f" (pumping alone, it draws river water above π q₀ d = {rs['critical_rate']:,.0f} m³/day)"
+                elif rs['regional_flow_toward_river'] < 0:
+                    line += ' (the river feeds the aquifer here, so some river water reaches any well downstream of it)'
+                report.append(line)
+            report.append('')
 
     # 3 protection zones -------------------------------------------------------
     zones = {}
@@ -120,26 +218,47 @@ def run(cfg_path):
         entry.update(source=c['source'], sink=c['sink'])
         line = (f"- {c['source']} → {c['sink']}: {con['captured_fraction'] * 100:.0f} % of the injected water reaches "
                 f"the well ({con['share_of_sink_water'] * 100:.0f} % of what it pumps)")
+        if con['to_river'] > 0:
+            line += f"; {con['to_river'] * 100:.0f} % flows into the river"
         if con['times']:
             alpha = float(c.get('dispersivity', 0.1 * np.median(con['lengths'])))
-            t_end = max(5 * np.median(con['times']), 365.0)
+            Rf = float(c.get('retardation', 1.0))
+            hl = c.get('half_life_days')
+            if Rf < 1 or (hl is not None and float(hl) <= 0):
+                raise SystemExit('connection: retardation must be ≥ 1 and half_life_days > 0')
+            reactive = Rf != 1 or bool(hl)
+            t_end = max(5 * np.median(con['times']) * Rf, 365.0)
             tt = np.linspace(0, t_end, 1500)
-            cr = streamtube_breakthrough(con['times'], con['lengths'], alpha, tt) * con['share_of_sink_water']
+            share = con['share_of_sink_water']
+            cr = streamtube_breakthrough(con['times'], con['lengths'], alpha, tt, R=Rf, half_life=hl) * share
+            cr0 = streamtube_breakthrough(con['times'], con['lengths'], alpha, tt) * share if reactive else None
             c0, cb = c.get('source_concentration'), c.get('background', 0.0)
-            entry.update(dispersivity=alpha)
+            entry.update(dispersivity=alpha, retardation=Rf, half_life_days=hl)
             line += f"; first water after {con['first_arrival']:.0f} days (advection)"
+            if reactive:
+                line += (f"; the solute moves {Rf:g} times slower than the water" if Rf != 1 else '') + \
+                        (f"{' and' if Rf != 1 else ';'} breaks down with a half-life of {float(hl):g} days" if hl else '')
             if c0 is not None:
                 conc = cb + (c0 - cb) * cr
+                conc0 = cb + (c0 - cb) * cr0 if reactive else None
                 lim = c.get('limit')
+                unit = c.get('unit', '')
+
+                def first_above(x):
+                    return float(tt[np.argmax(x >= lim)]) if (x >= lim).any() else None
                 if lim is not None:
-                    hit = np.argmax(conc >= lim) if (conc >= lim).any() else None
-                    entry['days_to_limit'] = float(tt[hit]) if hit is not None else None
-                    unit = c.get('unit', '')
-                    line += (f"; above {lim:g} {unit} after {tt[hit]:.0f} days" if hit is not None
-                             else f"; stays below {lim:g} {unit}")
-                curves.append((c, tt, conc, lim))
+                    hit = first_above(conc)
+                    entry['days_to_limit'] = hit
+                    line += (f"; above {lim:g} {unit} after {hit:.0f} days" if hit is not None
+                             else f"; stays below {lim:g} {unit} (at most {conc.max():.2g} {unit} by day {t_end:.0f})")
+                    if reactive:
+                        hit0 = first_above(conc0)
+                        entry['days_to_limit_conservative'] = hit0
+                        line += ('; without sorption and breakdown it would pass the limit after '
+                                 f'{hit0:.0f} days' if hit0 is not None else '; it would stay below even without sorption and breakdown')
+                curves.append((c, tt, conc, lim, conc0))
             else:
-                curves.append((c, tt, cr, None))
+                curves.append((c, tt, cr, None, cr0))
         R['connections'].append(entry)
         report.append(line)
     if cfg.get('connection'):
@@ -161,7 +280,9 @@ def run(cfg_path):
         for sc in scans:
             nm = names.get(int(sc['angle']), f"{sc['angle']:g}° from flow")
             report.append(f"- {nm}: " + (f"safe from {sc['safe_distance']:.0f} m" if sc['safe_distance']
-                                         else 'not safe within the scanned distances'))
+                                         else 'not safe within the scanned distances')
+                          + (f" (beyond the {field.boundary.kind} from {sc['beyond_boundary_from']:.0f} m)"
+                             if sc.get('beyond_boundary_from') else ''))
         if abs(Qs - st['injection_rate']) < 1e-9:
             report.append(f"- equal-rate doublet check: 2Q/(π q₀) = {doublet_critical_distance(Qs, q0):.0f} m")
         report.append('')
@@ -179,30 +300,113 @@ def run(cfg_path):
 
 
 # -- figures ------------------------------------------------------------------
+# Two looks: "day" (light background, the default) and "night" (dark navy). Both use the same blue / teal / amber
+# colours: blue for groundwater reaching wells, teal for river water and fitted curves, amber for injected water.
+THEMES = {
+    'day': dict(fig='#ffffff', ax='#ffffff', ink='#0f1b2d', ink2='#33425a', muted='#5b6b84', line='#c9d2de', grid='#edf1f6',
+                blue='#2a6fd0', teal='#0f8f84', amber='#c27a00', grey='#9aa6b8', zone='#5b6b84',
+                river_fill='#dcebf8', river_edge='#2a6fd0', barrier_fill='#eceff3', barrier='#4a5568', halo='#ffffff'),
+    'night': dict(fig='#0b1220', ax='#0e1626', ink='#e7edf7', ink2='#c3cddd', muted='#8d9bb3', line='#26344d', grid='#172338',
+                  blue='#3987e5', teal='#4fd1c5', amber='#e0a43a', grey='#5d6c86', zone='#b9c4d6',
+                  river_fill='#0f2f4d', river_edge='#60a5fa', barrier_fill='#151d2c', barrier='#c3cddd', halo='#0e1626'),
+}
+P = dict(THEMES['day'])
+_FONTS = {}
+
+
+def set_theme(name):
+    name = (name or 'day').lower()
+    if name not in THEMES:
+        raise SystemExit(f"figures.theme must be one of {list(THEMES)}")
+    P.clear()
+    P.update(THEMES[name])
+    P['name'] = name
+
+
+def _font(names, fallback):
+    """First installed font family of `names` (Inter and JetBrains Mono when present)."""
+    key = tuple(names)
+    if key not in _FONTS:
+        from matplotlib import font_manager
+        have = {f.name for f in font_manager.fontManager.ttflist}
+        _FONTS[key] = next((nm for nm in names if nm in have), fallback)
+    return _FONTS[key]
+
+
 def _plt():
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    plt.rcParams.update({'font.size': 10, 'axes.spines.top': False, 'axes.spines.right': False,
-                         'axes.grid': True, 'grid.color': '#e6e8ec', 'grid.linewidth': 0.8})
+    plt.rcParams.update({'font.family': _font(['Inter'], 'DejaVu Sans'), 'font.size': 10,
+                         'figure.facecolor': P['fig'], 'savefig.facecolor': P['fig'], 'axes.facecolor': P['ax'],
+                         'text.color': P['ink'], 'axes.labelcolor': P['ink2'], 'axes.edgecolor': P['line'],
+                         'xtick.color': P['muted'], 'ytick.color': P['muted'], 'legend.labelcolor': P['ink2'],
+                         'axes.spines.top': False, 'axes.spines.right': False,
+                         'axes.grid': True, 'grid.color': P['grid'], 'grid.linewidth': 0.8})
     return plt
 
 
-def plot_pumping_test(t_raw, s, fit, Q, r, k, unit, path):
+def _style(ax, title=None):
+    """Ticks in a monospaced font, no tick marks, title on the left."""
+    mono = _font(['JetBrains Mono'], 'DejaVu Sans Mono')
+    for lab in ax.get_xticklabels(which='both') + ax.get_yticklabels(which='both'):
+        lab.set_fontfamily(mono)
+        lab.set_fontsize(8)
+    ax.tick_params(which='both', length=0, pad=5)
+    if title:
+        ax.set_title(title, loc='left', fontsize=11, fontweight='semibold', color=P['ink'], pad=10)
+
+
+def _halo():
+    import matplotlib.patheffects as pe
+    return [pe.withStroke(linewidth=3.2, foreground=P['halo'])]
+
+
+def plot_pumping_test(t_raw, s, fit, Q, r, k, unit, path, rec=None, rec_data=None):
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(6.4, 4))
+    fig, axes = plt.subplots(1, 2 if rec else 1, figsize=(12, 4) if rec else (6.4, 4), squeeze=False)
+    ax = axes[0, 0]
     tt = np.logspace(np.log10(t_raw.min()), np.log10(t_raw.max()), 200)
-    ax.plot(t_raw, s, 'o', ms=5, color=C_BLUE, label='Measured')
-    ax.plot(tt, theis_drawdown(tt * k, r, fit['T'], fit['S'], Q), color=C_ORANGE, lw=2,
-            label=f"Theis: T = {fit['T']:.0f} m²/d, S = {fit['S']:.1e}")
-    cj = fit['cooper_jacob']
-    line = cj['slope_per_log_cycle'] * np.log10(tt * k / cj['t0'])
-    ax.plot(tt[line > 0], line[line > 0], '--', color=C_AQUA, lw=1.8, label=f"Cooper–Jacob: T = {cj['T']:.0f} m²/d")
+    ax.plot(t_raw, s, 'o', ms=5, color=P['blue'], mec=P['ax'], mew=0.8, label='Measured', zorder=3)
+    if fit['model'] == 'hantush':
+        ax.plot(tt, model_drawdown(fit, tt * k, r, Q), color=P['teal'], lw=2.2,
+                label=f"Hantush–Jacob: T = {fit['T']:.0f} m²/d, B = {fit['B']:.0f} m")
+        th = fit['theis']
+        ax.plot(tt, theis_drawdown(tt * k, r, th['T'], th['S'], Q), ls=(0, (2, 3)), color=P['muted'], lw=1.6,
+                label=f"Theis (no leakage): T = {th['T']:.0f} m²/d")
+    else:
+        ax.plot(tt, theis_drawdown(tt * k, r, fit['T'], fit['S'], Q), color=P['teal'], lw=2.2,
+                label=f"Theis: T = {fit['T']:.0f} m²/d, S = {fit['S']:.1e}")
+        cj = fit['cooper_jacob']
+        if cj:
+            line = cj['slope_per_log_cycle'] * np.log10(tt * k / cj['t0'])
+            ax.plot(tt[line > 0], line[line > 0], ls=(0, (5, 3)), color=P['amber'], lw=1.6,
+                    label=f"Cooper–Jacob: T = {cj['T']:.0f} m²/d")
     ax.set_xscale('log')
-    ax.set_xlabel(f'Time ({unit})')
+    ax.set_xlabel(f'Time since pumping started ({unit})')
     ax.set_ylabel('Drawdown (m)')
-    ax.set_title(f'Pumping test, observation well at {r:g} m', loc='left', fontsize=11)
     ax.legend(frameon=False)
+    _style(ax, f'Pumping test, observation well at {r:g} m')
+    if rec:
+        tr, sr, tpump = rec_data
+        ax = axes[0, 1]
+        ratio = (tpump + tr * k) / (tr * k)
+        ax.plot(ratio, sr, 'o', ms=5, color=P['blue'], mec=P['ax'], mew=0.8, label='Measured', zorder=3)
+        tm = np.logspace(np.log10(tr.min() * k), np.log10(tr.max() * k), 200)
+        B = fit['B'] if rec['leaky'] else np.inf
+        model = hantush_drawdown(tpump + tm, r, rec['T'], rec['S'], Q, B) - hantush_drawdown(tm, r, rec['T'], rec['S'], Q, B)
+        ax.plot((tpump + tm) / tm, model, color=P['teal'], lw=2.2,
+                label=f"Superposition fit: T = {rec['T']:.0f} m²/d, S = {rec['S']:.1e}")
+        if not rec['leaky']:
+            ln = rec['line']
+            xr = np.logspace(0, np.log10(ratio.max()), 50)
+            ax.plot(xr, ln['slope_per_log_cycle'] * np.log10(xr) + ln['intercept'], ls=(0, (5, 3)), color=P['amber'], lw=1.6,
+                    label=f"Theis recovery line: T = {ln['T']:.0f} m²/d")
+        ax.set_xscale('log')
+        ax.set_xlabel("t / t′ (time since pumping started / time since it stopped)")
+        ax.set_ylabel('Residual drawdown (m)')
+        ax.legend(frameon=False)
+        _style(ax, 'Recovery after the pump stopped')
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -214,52 +418,103 @@ def plot_map(field, zones, stag, path, title=''):
     big = max(abs(w.Q) for w in field.wells)
     spread = max(max(xs) - min(xs), max(ys) - min(ys))
     pad = float(np.clip(max(3 * big / (2 * np.pi * max(field.q0, 1e-6)), 0.6 * spread), 400, 3000))
-    ext = (min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad)
+    ext = [min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad]
+    bd0 = field.boundary
+    if bd0 is not None:
+        # show only a strip beyond a boundary that runs roughly along an axis
+        keep = 0.12 * (ext[1] - ext[0])
+        if abs(bd0.u.real) < 0.3:          # roughly north-south
+            xb = [bd0.x1 + (y - bd0.y1) * bd0.u.real / bd0.u.imag for y in ext[2:]]
+            if field._aq * bd0.side(complex(bd0.x1 - 1, bd0.y1)) < 0:
+                ext[0] = max(ext[0], min(xb) - keep)
+            else:
+                ext[1] = min(ext[1], max(xb) + keep)
+        elif abs(bd0.u.imag) < 0.3:        # roughly east-west
+            yb = [bd0.y1 + (x - bd0.x1) * bd0.u.imag / bd0.u.real for x in ext[:2]]
+            if field._aq * bd0.side(complex(bd0.x1, bd0.y1 - 1)) < 0:
+                ext[2] = max(ext[2], min(yb) - keep)
+            else:
+                ext[3] = min(ext[3], max(yb) + keep)
     fig, ax = plt.subplots(figsize=(7, 7 * (ext[3] - ext[2]) / (ext[1] - ext[0])))
     ax.grid(False)
     ctr = complex((ext[0] + ext[1]) / 2, (ext[2] + ext[3]) / 2)
     rr = 1.6 * max(ext[1] - ext[0], ext[3] - ext[2])
 
-    def draw(res, color, lw, alpha):
-        for path_ in res['paths']:
+    def draw(res, color, lw, alpha, river_color=None):
+        for path_, st in zip(res['paths'], res['status']):
             q = np.array(path_)
-            ax.plot(q.real, q.imag, color=color, lw=lw, alpha=alpha, solid_capstyle='round')
+            c = river_color if (river_color and st == 'river') else color
+            ax.plot(q.real, q.imag, color=c, lw=lw, alpha=alpha, solid_capstyle='round', zorder=2)
+
+    bd = field.boundary
+    if bd is not None:
+        far = 4 * max(ext[1] - ext[0], ext[3] - ext[2])
+        a, b = bd.p - bd.u * far, bd.p + bd.u * far
+        out = -field._aq * 1j * bd.u          # unit normal pointing away from the aquifer
+        side = [a, b, b + out * far, a + out * far]
+        river = bd.kind == 'river'
+        ax.fill([z.real for z in side], [z.imag for z in side], color=P['river_fill'] if river else P['barrier_fill'],
+                lw=0, zorder=0, hatch=None if river else '///', edgecolor=P['line'])
+        ax.plot([a.real, b.real], [a.imag, b.imag], color=P['river_edge'] if river else P['barrier'],
+                lw=2.6 if river else 2.0, ls='-' if river else (0, (6, 3)), zorder=4, solid_capstyle='butt')
 
     # regional flow
     u = field.flow_dir
     perp = u * 1j
-    starts = [ctr - u * rr / 2 + perp * s for s in np.linspace(-rr / 2, rr / 2, 25)]
-    draw(field.track(np.array(starts), r_stop=rr, center=ctr, ds_max=15), C_GREY, 0.7, 0.6)
+    starts = np.array([ctr - u * rr / 2 + perp * s for s in np.linspace(-rr / 2, rr / 2, 25)])
+    if bd is not None:
+        cross = (np.conj(bd.u) * u).imag
+        bad = ~field.in_aquifer(starts)
+        if abs(cross) > 1e-9:       # flow leaves the river: start the lines on the river bank
+            starts[bad] = starts[bad] - bd.side(starts[bad]) / cross * u + 0.5 * u
+            bad = ~field.in_aquifer(starts)
+        starts = starts[~bad]
+    if starts.size:
+        draw(field.track(starts, r_stop=rr, center=ctr, ds_max=15), P['grey'], 0.7, 0.75)
     for w in field.wells:
         if w.Q > 0:
-            draw(field.track(field.ring(w, 36), backward=True, r_stop=rr, center=ctr, ds_max=8), C_BLUE, 0.9, 0.85)
+            draw(field.track(field.ring(w, 36), backward=True, r_stop=rr, center=ctr, ds_max=8), P['blue'], 0.9, 0.9,
+                 river_color=P['teal'])
         elif w.Q < 0:
-            draw(field.track(field.ring(w, 36), r_stop=rr, center=ctr, ds_max=8), C_ORANGE, 0.9, 0.9)
+            draw(field.track(field.ring(w, 36), r_stop=rr, center=ctr, ds_max=8), P['amber'], 0.9, 0.95)
     for name, iso in zones.items():
         for d, poly in sorted(iso.items(), reverse=True):
             q = np.array(poly)
-            ax.fill(q[:, 0], q[:, 1], color=C_AQUA, alpha=0.18 if d == min(iso) else 0.08, lw=0)
-            ax.plot(q[:, 0], q[:, 1], color=C_AQUA, lw=1.2)
+            first = d == min(iso)
+            ax.fill(q[:, 0], q[:, 1], color=P['zone'], alpha=0.12 if first else 0.05, lw=0, zorder=1)
+            ax.plot(q[:, 0], q[:, 1], color=P['zone'], lw=1.1, ls='-' if first else (0, (4, 3)), zorder=3)
             right = q[np.argmax(q[:, 0])]
             ax.annotate(f'{d:g} d', right, xytext=(4, 0), textcoords='offset points', va='center', fontsize=8,
-                        color='#137a55', fontweight='bold')
-    for w in field.wells:
-        ax.plot(w.x, w.y, 'o', ms=9, mfc=C_BLUE if w.Q > 0 else C_ORANGE, mec='white', mew=1.5, zorder=5)
-        ax.annotate(w.name, (w.x, w.y), xytext=(0, 9), textcoords='offset points', ha='center', fontsize=9,
-                    fontweight='bold', zorder=6)
+                        color=P['ink2'], fontfamily=_font(['JetBrains Mono'], 'DejaVu Sans Mono'), path_effects=_halo(), zorder=6)
     for x, y in stag:
-        ax.plot(x, y, 'D', ms=6, color='#333', zorder=5)
+        ax.plot(x, y, 'D', ms=5.5, color=P['teal'], mec=P['ax'], mew=1, zorder=5)
+    for w in field.wells:
+        ax.plot(w.x, w.y, 'o', ms=9, mfc=P['ax'], mec=P['blue'] if w.Q > 0 else P['amber'], mew=2.2, zorder=6)
+        ax.annotate(w.name, (w.x, w.y), xytext=(0, 10), textcoords='offset points', ha='center', fontsize=9,
+                    fontweight='semibold', color=P['ink'], path_effects=_halo(), zorder=7)
     ax.set_xlim(ext[0], ext[1])
     ax.set_ylim(ext[2], ext[3])
     ax.set_aspect('equal')
     ax.set_xlabel('x (m)')
     ax.set_ylabel('y (m)')
+    for k in ('left', 'bottom'):
+        ax.spines[k].set_visible(False)
     from matplotlib.lines import Line2D
-    h = [Line2D([], [], color=C_GREY, label='Regional flow'), Line2D([], [], color=C_BLUE, label='Water reaching extraction wells'),
-         Line2D([], [], color=C_ORANGE, label='Water from injection wells'),
-         Line2D([], [], color=C_AQUA, label='Time-of-travel zones'), Line2D([], [], marker='D', ls='', color='#333', label='Stagnation point')]
-    ax.legend(handles=h, loc='lower left', fontsize=8, framealpha=0.9)
-    ax.set_title(title, loc='left', fontsize=11)
+    h = [Line2D([], [], color=P['grey'], label='Regional flow'), Line2D([], [], color=P['blue'], label='Water reaching extraction wells')]
+    if bd is not None and bd.kind == 'river':
+        h += [Line2D([], [], color=P['teal'], label='River water reaching wells'),
+              Line2D([], [], color=P['river_edge'], lw=2.6, label='River (constant head)')]
+    elif bd is not None:
+        h.append(Line2D([], [], color=P['barrier'], lw=2.0, ls=(0, (6, 3)), label='Barrier (no flow)'))
+    if any(w.Q < 0 for w in field.wells):
+        h.append(Line2D([], [], color=P['amber'], label='Water from injection wells'))
+    if zones:
+        h.append(Line2D([], [], color=P['zone'], label='Time-of-travel zones'))
+    if stag:
+        h.append(Line2D([], [], marker='D', ls='', color=P['teal'], label='Stagnation point'))
+    leg = ax.legend(handles=h, loc='lower left', fontsize=8, framealpha=0.92, facecolor=P['ax'], edgecolor=P['line'], fancybox=False)
+    leg.set_zorder(8)
+    _style(ax, title)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -268,17 +523,21 @@ def plot_map(field, zones, stag, path, title=''):
 def plot_breakthrough(curves, path):
     plt = _plt()
     fig, ax = plt.subplots(figsize=(6.4, 4))
-    colors = [C_ORANGE, C_BLUE, C_AQUA]
-    for i, (c, tt, conc, lim) in enumerate(curves):
-        ax.plot(tt, conc, color=colors[i % 3], lw=2, label=f"{c['source']} → {c['sink']}")
+    colors = [P['amber'], P['blue'], P['teal']]
+    for i, (c, tt, conc, lim, conc0) in enumerate(curves):
+        col = colors[i % 3]
+        ax.plot(tt, conc, color=col, lw=2.2, label=f"{c['source']} → {c['sink']}")
+        if conc0 is not None:
+            ax.plot(tt, conc0, ls=(0, (4, 3)), color=col, lw=1.5, label='same, without sorption or breakdown')
         if lim is not None:
-            ax.axhline(lim, color='#555', ls='--', lw=1)
-            ax.annotate(f"limit {lim:g} {c.get('unit', '')}", (tt[-1], lim), xytext=(-4, 4), textcoords='offset points', ha='right', fontsize=8)
+            ax.axhline(lim, color=P['muted'], lw=1)
+            ax.annotate(f"limit {lim:g} {c.get('unit', '')}", (tt[-1], lim), xytext=(-4, -12), textcoords='offset points', ha='right',
+                        fontsize=8, color=P['ink2'], fontfamily=_font(['JetBrains Mono'], 'DejaVu Sans Mono'))
     ax.set_xlabel('Days since injection started')
     unit = curves[0][0].get('unit', '')
     ax.set_ylabel(f'Concentration in pumped water ({unit})' if unit else 'Concentration in pumped water')
-    ax.set_title('Breakthrough at the extraction well', loc='left', fontsize=11)
-    ax.legend(frameon=False)
+    ax.legend(frameon=False, loc='best')
+    _style(ax, 'Breakthrough at the extraction well')
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -288,15 +547,15 @@ def plot_siting(scans, path):
     plt = _plt()
     fig, ax = plt.subplots(figsize=(6.4, 4))
     names = {0: 'Down-gradient', 90: 'Cross-gradient', 180: 'Up-gradient'}
-    colors = [C_BLUE, C_AQUA, C_ORANGE]
+    colors = [P['blue'], P['teal'], P['amber']]
     for i, sc in enumerate(scans):
-        ax.plot(sc['distances'], np.array(sc['share']) * 100, color=colors[i % 3], lw=2,
+        ax.plot(sc['distances'], np.array(sc['share'], float) * 100, color=colors[i % 3], lw=2.2,
                 label=names.get(int(sc['angle']), f"{sc['angle']:g}°"))
     ax.set_xlabel('Distance from the extraction well (m)')
     ax.set_ylabel('Share of pumped water from the new well (%)')
     ax.set_ylim(-3, 105)
-    ax.set_title('Where can a new injection well go?', loc='left', fontsize=11)
     ax.legend(frameon=False)
+    _style(ax, 'Where can a new injection well go?')
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -313,6 +572,10 @@ def write_geojson(field, zones, path, crs=None):
                           'properties': {'kind': 'time_of_travel_zone', 'well': name, 'days': d,
                                          'area_ha': round(polygon_area(poly) / 1e4, 2)},
                           'geometry': {'type': 'Polygon', 'coordinates': [[[round(x, 2), round(y, 2)] for x, y in poly]]}})
+    bd = field.boundary
+    if bd is not None:
+        feats.append({'type': 'Feature', 'properties': {'kind': bd.kind},
+                      'geometry': {'type': 'LineString', 'coordinates': [[bd.x1, bd.y1], [bd.x2, bd.y2]]}})
     gj = {'type': 'FeatureCollection', 'features': feats}
     if crs:
         gj['crs'] = {'type': 'name', 'properties': {'name': crs}}
@@ -323,8 +586,9 @@ def write_geojson(field, zones, path, crs=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='wellfield', description=__doc__.split('\n')[0])
     ap.add_argument('config', help='TOML file describing the site')
+    ap.add_argument('--theme', choices=sorted(THEMES), help='look of the figures (default: figures.theme in the config, else day)')
     a = ap.parse_args(argv)
-    run(a.config)
+    run(a.config, a.theme)
 
 
 if __name__ == '__main__':

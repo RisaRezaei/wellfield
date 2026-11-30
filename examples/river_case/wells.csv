@@ -1,0 +1,4 @@
+name,x,y,rate
+Well 1,-80,200,2000
+Well 2,-80,-200,2000
+Infiltration well,150,0,-500

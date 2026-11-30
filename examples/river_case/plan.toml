@@ -1,0 +1,42 @@
+# Bank filtration beside a river, fictional site
+title = "Two wells 70 m from a river"
+output = "out_plan"
+
+[aquifer]
+thickness = 25.0          # m
+porosity = 0.25           # effective porosity
+
+[pumping_test]
+file = "pumping_test.csv" # columns: time, drawdown (m); test well 1.5 km from the river
+time_unit = "minutes"
+rate = 1500.0             # m3/day
+distance = 50.0           # m from the pumping well to the observation well
+model = "auto"            # "theis", "hantush" (leaky aquifer) or "auto": choose by AICc
+recovery_file = "recovery.csv"   # columns: time since the pump stopped, residual drawdown (m)
+pumping_duration = 2880          # how long the pump ran before it stopped, in time_unit
+
+[regional_flow]
+gradient = 0.002          # toward the river
+flow_azimuth = 270        # degrees clockwise from north: flowing west
+
+[boundary]
+type = "river"            # "river" (constant head) or "barrier" (no flow: a fault, the edge of the aquifer)
+points = [[-150, -3000], [-150, 3000]]   # two points on the river line (m)
+young_days = 50           # report the share of pumped water that left the river less than this many days ago
+
+[wells]
+file = "wells.csv"        # columns: name, x, y, rate (m3/day; + extraction, - injection)
+
+[protection_zones]
+wells = ["Well 1", "Well 2"]
+days = [50, 365]
+
+[[connection]]
+source = "Infiltration well"
+sink = "Well 1"
+dispersivity = 15.0              # m
+source_concentration = 2.0       # µg/L of a trace organic compound in the infiltrated water
+limit = 0.1                      # µg/L
+unit = "µg/L"
+retardation = 1.5                # sorption: the compound moves 1.5 times slower than the water
+half_life_days = 365             # first-order breakdown in the aquifer

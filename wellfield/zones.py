@@ -1,4 +1,5 @@
-"""Protection zones, injection-to-supply connections and well-siting scans."""
+"""Protection zones, injection-to-supply connections, river water in wells
+and well-siting scans."""
 import numpy as np
 
 from .flowfield import FlowField, Well
@@ -36,8 +37,9 @@ def connection(field: FlowField, source, sink, n=360, r_stop=None):
 
     Particles are released evenly around the injection well, so each carries
     the same share of the injected flow. Returns the share of injected water
-    captured, the share of the sink's water that comes from the source, and
-    the travel times and path lengths of the captured particles.
+    captured, the share of the sink's water that comes from the source, the
+    share that flows into a river boundary, and the travel times and path
+    lengths of the captured particles.
     """
     s, k = field.well(source), field.well(sink)
     if s.Q >= 0:
@@ -50,6 +52,7 @@ def connection(field: FlowField, source, sink, n=360, r_stop=None):
     frac = float(cap.mean())
     return dict(captured_fraction=frac,
                 share_of_sink_water=frac * abs(s.Q) / k.Q,
+                to_river=float((res['status'] == 'river').mean()),
                 n_particles=n,
                 unresolved=int((res['status'] == 'stalled').sum()),
                 times=res['time'][cap].tolist(),
@@ -64,6 +67,7 @@ def siting_scan(field: FlowField, sink, injection_rate, distances, angle=0.0, n=
 
     angle: direction of the new well relative to regional flow, in degrees
     (0 = down-gradient, 90 = cross-gradient to the left, 180 = up-gradient).
+    Places beyond a boundary (or within 1 m of it) are skipped (share None).
     Returns the curve and the smallest distance beyond which none is captured.
     """
     k = field.well(sink)
@@ -71,17 +75,59 @@ def siting_scan(field: FlowField, sink, injection_rate, distances, angle=0.0, n=
     shares = []
     for d in distances:
         zi = k.z + d * direction
+        if field.boundary is not None and field._aq * field.boundary.side(zi) < 1.0:
+            shares.append(np.nan)
+            continue
         new = Well('new injection', zi.real, zi.imag, -abs(injection_rate))
         f2 = field.with_wells(field.wells + [new])
         c = connection(f2, 'new injection', sink, n=n)
         shares.append(c['share_of_sink_water'])
-    shares = np.array(shares)
+    shares = np.array(shares, float)
+    ok = np.isfinite(shares)
     safe = None
     for i in range(len(distances)):
-        if np.all(shares[i:] == 0):
+        if ok[i] and np.all(shares[i:][ok[i:]] == 0):
             safe = float(distances[i])
             break
-    return dict(distances=[float(d) for d in distances], share=shares.tolist(), safe_distance=safe, angle=angle)
+    return dict(distances=[float(d) for d in distances], share=[float(x) if np.isfinite(x) else None for x in shares],
+                safe_distance=safe, angle=angle, beyond_boundary_from=float(distances[np.argmin(ok)]) if not ok.all() else None)
+
+
+def river_share(field: FlowField, well_name, n=360, r_stop=None, young_days=50.0):
+    """How much of an extraction well's water comes from the river (bank filtration)?
+
+    Particles are tracked backward from a ring around the well; each carries
+    the same share of the pumped flow. Returns the share that started in the
+    river, the first and median travel times from the river, the share of all
+    pumped water that left the river less than `young_days` ago, and the
+    critical rate at which this well, pumping alone, starts to draw river water.
+    """
+    bd = field.boundary
+    if bd is None or bd.kind != 'river':
+        raise ValueError('river_share needs a river boundary')
+    w = field.well(well_name)
+    if w.Q <= 0:
+        raise ValueError(f'{well_name} is not an extraction well')
+    d = field.distance_to_boundary(well_name)
+    res = field.track(field.ring(w, n), backward=True, keep_paths=False,
+                      r_stop=r_stop or max(5000.0, 50 * d), center=w.z)
+    riv = res['status'] == 'river'
+    tt = res['time'][riv]
+    # regional flow toward the river (+) or away from it (-), per unit width
+    toward = -float(np.sign(bd.side(w.z))) * (np.conj(bd.u) * complex(field.qx, field.qy)).imag
+    q_c = np.pi * toward * d if toward > 0 else 0.0
+    return dict(share=float(riv.mean()),
+                distance_to_river=d,
+                n_particles=n,
+                unresolved=int((res['status'] == 'stalled').sum()),
+                share_from_aquifer=float((res['status'] == 'out').mean()),
+                times=tt.tolist(),
+                first_arrival=float(tt.min()) if riv.any() else None,
+                median_travel_time=float(np.median(tt)) if riv.any() else None,
+                young_days=float(young_days),
+                share_younger=float((riv & (res['time'] < young_days)).mean()),
+                critical_rate=float(q_c),
+                regional_flow_toward_river=toward)
 
 
 def doublet_critical_distance(Q, q0):
