@@ -55,3 +55,37 @@ def test_night_theme_and_bad_theme(copy):
     assert (d / 'out_plan' / 'flow_map.png').exists()
     with pytest.raises(SystemExit, match='theme'):
         run(str(d / 'plan.toml'), theme='sepia')
+
+
+def test_pumping_minutes_and_hours_give_same_fit(copy):
+    import csv
+
+    case = copy('brine_case')
+    config = case / 'plan.toml'
+    data = case / 'pumping_test.csv'
+
+    text = config.read_text(encoding='utf-8')
+    assert 'time_unit = "minutes"' in text
+    minutes = run(str(config))['pumping_test']
+
+    # Convert only the time column; keep the measured drawdown unchanged.
+    with data.open(encoding='utf-8', newline='') as f:
+        rows = list(csv.DictReader(f))
+    with data.open('w', encoding='utf-8', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=['time', 'drawdown'])
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({
+                'time': float(row['time']) / 60,
+                'drawdown': row['drawdown'],
+            })
+
+    config.write_text(
+        text.replace('time_unit = "minutes"', 'time_unit = "hours"'),
+        encoding='utf-8',
+    )
+    hours = run(str(config))['pumping_test']
+
+    assert hours['model'] == minutes['model']
+    for key in ('T', 'S'):
+        assert hours[key] == pytest.approx(minutes[key], rel=1e-6)
